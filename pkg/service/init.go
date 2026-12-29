@@ -7,11 +7,13 @@ import (
 	"os"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 
 	bsfContext "github.com/free5gc/bsf/internal/context"
+	"github.com/free5gc/bsf/internal/db/dbfactory"
 	"github.com/free5gc/bsf/internal/logger"
 	businessMetrics "github.com/free5gc/bsf/internal/metrics/business"
 	"github.com/free5gc/bsf/internal/sbi"
@@ -35,6 +37,7 @@ type BsfAppInterface interface {
 var BSF BsfAppInterface
 
 type BsfApp struct {
+	storeConfig *factory.DbConfig
 	BsfAppInterface
 
 	cfg    *factory.Config
@@ -42,8 +45,6 @@ type BsfApp struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
-	// Closed once the startup NRF registration and any heartbeat Start have returned.
-	registerDone chan struct{}
 
 	processor     *processor.Processor
 	consumer      *consumer.Consumer
@@ -57,8 +58,13 @@ func NewApp(ctx context.Context, cfg *factory.Config, tlsKeyLogPath string) (*Bs
 	); err != nil {
 		return nil, err
 	}
+	dbConfig, err := cfg.Configuration.DatabaseConfig()
+	if err != nil {
+		return nil, err
+	}
 	bsf := &BsfApp{
-		cfg: cfg,
+		cfg:         cfg,
+		storeConfig: dbConfig,
 	}
 	bsf.SetLogEnable(cfg.Logger.Enable)
 	bsf.SetLogLevel(cfg.Logger.Level)
@@ -70,7 +76,6 @@ func NewApp(ctx context.Context, cfg *factory.Config, tlsKeyLogPath string) (*Bs
 	bsf.bsfCtx = bsfContext.BsfSelf
 
 	// Initialize consumer
-	var err error
 	if bsf.consumer, err = consumer.NewConsumer(bsf); err != nil {
 		return nil, fmt.Errorf("failed to initialize consumer: %w", err)
 	}
@@ -87,6 +92,7 @@ func NewApp(ctx context.Context, cfg *factory.Config, tlsKeyLogPath string) (*Bs
 
 	// Set BSF context configuration
 	bsf.bsfCtx.NrfUri = cfg.Configuration.NrfUri
+	bsf.bsfCtx.NrfCertPem = cfg.Configuration.NrfCertPem
 
 	// Initialize metrics if enabled
 	if cfg.AreMetricsEnabled() {
@@ -190,32 +196,40 @@ func (a *BsfApp) SetReportCaller(reportCaller bool) {
 	logger.Log.SetReportCaller(reportCaller)
 }
 
-func (a *BsfApp) Start() {
+func (a *BsfApp) Start() error {
 	logger.MainLog.Infoln("BSF started")
 
 	if err := factory.CheckConfigVersion(); err != nil {
 		logger.MainLog.Warnf("Config version error: %v", err)
 	}
 
-	// Initialize MongoDB connection
-	if mongoErr := a.bsfCtx.ConnectMongoDB(a.ctx); mongoErr != nil {
-		logger.MainLog.Warnf("MongoDB connection failed: %+v", mongoErr)
-	} else {
-		// Load existing bindings from MongoDB
-		if loadErr := a.bsfCtx.LoadPcfBindingsFromMongoDB(); loadErr != nil {
-			logger.MainLog.Warnf("Failed to load PCF bindings from MongoDB: %+v", loadErr)
+	// Resolve the authorization policy before accepting management requests.
+	if err := a.consumer.RegisterWithNRF(a.ctx); err != nil {
+		if a.ctx.Err() != nil {
+			return nil
+		}
+		a.cancel()
+		return fmt.Errorf("register BSF with NRF: %w", err)
+	}
+
+	if a.storeConfig != nil {
+		dbCtx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
+		store, err := dbfactory.Open(dbCtx, a.storeConfig)
+		cancel()
+		if err != nil {
+			logger.MainLog.Warnf("BSF database connection failed, using memory: %v", err)
+		} else {
+			a.bsfCtx.SetBindingStore(store)
+			loadCtx, stop := context.WithTimeout(a.ctx, 30*time.Second)
+			if err = a.bsfCtx.LoadPcfBindings(loadCtx); err != nil {
+				logger.MainLog.Warnf("load PCF bindings: %v", err)
+			}
+			stop()
 		}
 	}
 
 	// Start cleanup routine for expired and inactive bindings
 	a.bsfCtx.StartCleanupRoutine()
-
-	// Set before the shutdown listener can read it.
-	a.registerDone = make(chan struct{})
-
-	// Start listening for shutdown events
-	a.wg.Add(1)
-	go a.listenShutdownEvent()
 
 	// Start metrics server if enabled
 	if a.cfg.AreMetricsEnabled() && a.metricsServer != nil {
@@ -224,23 +238,17 @@ func (a *BsfApp) Start() {
 			a.cfg.GetMetricsScheme(), a.cfg.GetMetricsBindingAddr())
 	}
 
-	// Register with NRF - moved to consumer
-	go func() {
-		defer close(a.registerDone)
-		if err := a.consumer.RegisterWithNRF(a.ctx); err != nil {
-			logger.MainLog.Errorf("BSF register to NRF Error: %+v", err)
-		} else {
-			logger.MainLog.Infof("BSF successfully registered with NRF")
-			// Only a registered profile has something to keep alive. The shutdown listener still holds a.wg here,
-			// so the heartbeat can join it.
-			a.consumer.StartHeartbeat(a.ctx, &a.wg)
-		}
-	}()
-
+	a.consumer.StartHeartbeat(a.ctx, &a.wg)
 	if err := a.sbiServer.Run(a.ctx, &a.wg); err != nil {
-		logger.MainLog.Fatalf("Run SBI server failed: %+v", err)
+		a.Terminate()
+		a.terminateProcedure()
+		a.WaitRoutineStopped()
+		return fmt.Errorf("start SBI server: %w", err)
 	}
+	a.wg.Add(1)
+	go a.listenShutdownEvent()
 	a.WaitRoutineStopped()
+	return nil
 }
 
 // Used in BSF planned removal procedure
@@ -313,7 +321,6 @@ func (a *BsfApp) terminateProcedure() {
 	if a.consumer != nil {
 		// No registration PUT or heartbeat PATCH may land after the deregistration. Both honor a.ctx, which is
 		// already canceled here.
-		<-a.registerDone
 		a.consumer.WaitHeartbeatStopped()
 
 		if err := a.consumer.DeregisterWithNRF(); err != nil {
@@ -324,11 +331,10 @@ func (a *BsfApp) terminateProcedure() {
 		}
 	}
 
-	// Disconnect from MongoDB
-	if a.bsfCtx != nil {
-		if err := a.bsfCtx.DisconnectMongoDB(); err != nil {
-			logger.MainLog.Errorf("Error disconnecting from MongoDB: %+v", err)
-		}
+	closeCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	if err := a.bsfCtx.CloseBindingStore(closeCtx); err != nil {
+		logger.MainLog.Errorf("close BSF database: %v", err)
 	}
 
 	logger.MainLog.Info("BSF termination complete")

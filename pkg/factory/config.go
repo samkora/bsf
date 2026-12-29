@@ -43,12 +43,14 @@ type Info struct {
 }
 
 type Configuration struct {
+	Db              *DbConfig      `yaml:"db,omitempty" valid:"-"`
 	ReadIdleTimeout *time.Duration `yaml:"readIdleTimeout,omitempty" valid:"optional"`
 	PingTimeout     *time.Duration `yaml:"pingTimeout,omitempty" valid:"optional"`
 	IdleTimeout     *time.Duration `yaml:"idleTimeout,omitempty" valid:"optional"`
 	BsfName         string         `yaml:"bsfName,omitempty"`
 	Sbi             *Sbi           `yaml:"sbi,omitempty"`
 	NrfUri          string         `yaml:"nrfUri,omitempty"`
+	NrfCertPem      string         `yaml:"nrfCertPem,omitempty"`
 	MongoDB         *MongoDB       `yaml:"mongodb,omitempty"`
 	Metrics         *Metrics       `yaml:"metrics,omitempty"`
 	// NfHeartBeatTimer is the fallback heartbeat interval in seconds, from 1 to
